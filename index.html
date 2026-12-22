@@ -45,6 +45,17 @@ input[type=range]{width:150px;accent-color:var(--ink)}
 .list span{color:var(--quiet);font-size:16px}
 .list .done{align-self:center;grid-column:2;grid-row:1/3}
 
+/* program */
+h2{font-size:24px;line-height:1.2;margin:0 0 8px;font-weight:600}
+.program{background:var(--paper);border:2px solid var(--ink);border-radius:6px;padding:20px;margin:24px 0 36px}
+.program .bar{margin:0 0 16px}
+.program .main{width:100%;font-size:22px;min-height:60px;margin:4px 0 12px}
+.program p:last-child{margin:0}
+.where{margin:0 0 4px;color:var(--quiet);font-size:16px}
+.left{position:sticky;top:0;z-index:1;background:var(--ground);padding:8px 0;margin:0;font-weight:600}
+.card{min-height:200px}
+.card .big{margin:12px 0}
+
 /* session */
 .top{display:flex;align-items:center;gap:16px;margin-bottom:28px}
 .top button{border-color:transparent;padding:10px 0;text-decoration:underline;text-underline-offset:4px}
@@ -78,6 +89,7 @@ nav div{max-width:640px;margin:0 auto;padding:12px 20px calc(12px + env(safe-are
 <body>
 <main id="app"></main>
 <script src="data.js"></script>
+<script src="program.js"></script>
 <script>
 const app = document.getElementById("app"), $ = s => app.querySelector(s);
 const NAMES = { L: "Lena", J: "Jonas" };
@@ -90,6 +102,34 @@ const store = {
   get(k, d) { try { return JSON.parse(localStorage.getItem("shadowing-" + k)) ?? d; } catch { return d; } },
   set(k, v) { try { localStorage.setItem("shadowing-" + k, JSON.stringify(v)); } catch {} },
 };
+
+/* Recordings of the program, kept on this device only. Gives undefined if the browser refuses. */
+function db(mode, fn) {
+  return new Promise(ok => {
+    let o;
+    try { o = indexedDB.open("shadowing", 1); } catch { return ok(); }
+    o.onupgradeneeded = () => o.result.createObjectStore("rec");
+    o.onerror = () => ok();
+    o.onsuccess = () => {
+      const end = v => { o.result.close(); ok(v); };
+      try {
+        const t = o.result.transaction("rec", mode), out = fn(t.objectStore("rec"));
+        t.oncomplete = () => end(out());
+        t.onerror = t.onabort = () => end();
+      } catch { end(); }
+    };
+  });
+}
+const keep = (names, v) => db("readwrite", st => { names.forEach(n => st.put(v, n)); return () => true; });
+const forget = all => db("readwrite", st => {
+  if (all) st.clear();
+  else { const k = st.getAllKeys(); k.onsuccess = () => k.result.forEach(n => n !== "day1" && st.delete(n)); }
+  return () => true;
+});
+async function keptRecordings() {
+  const got = await db("readonly", st => { const k = st.getAllKeys(), v = st.getAll(); return () => k.result.map((n, i) => [n, v.result[i]]); });
+  return Object.fromEntries((got || []).map(([n, v]) => [n, URL.createObjectURL(new Blob([v.data], { type: v.type }))]));
+}
 
 /* ---- One thing runs at a time. stop() ends audio, timers and microphone, whatever was going on. ---- */
 const audio = new Audio();
@@ -106,12 +146,14 @@ function stop() {
   if (j) j.abort();
   audio.pause();
   freeMic();
+  j?.awake?.then(l => l?.release());
   if (j) j.onEnd();   // at once, while the step it belongs to is still on the page
 }
 async function run(fn, onEnd) {
   stop();
   const j = job = new AbortController();
   j.onEnd = onEnd;
+  j.awake = navigator.wakeLock?.request("screen").catch(() => {});   // phones would lock in the middle of a step
   try { await fn(j.signal); }
   catch (e) { if (!j.signal.aborted) { console.error(e); note("The audio could not be played. Reload the page and try again."); } }
   if (job === j) stop();
@@ -155,14 +197,20 @@ async function openMic(sig) {
   rec = { recorder, stream, chunks };
   return true;
 }
-function saveRecording(name) {
+function saveRecording(slot) {
   if (!rec) return;
-  const r = rec;
+  const r = rec, s = S, name = key(slot);
   return new Promise(ok => {
-    r.recorder.onstop = () => {
-      if (S) {
+    r.recorder.onstop = async () => {
+      if (S && S === s) {
+        const blob = new Blob(r.chunks, { type: r.recorder.mimeType });
         if (S.rec[name]) URL.revokeObjectURL(S.rec[name]);
-        S.rec[name] = URL.createObjectURL(new Blob(r.chunks, { type: r.recorder.mimeType }));
+        S.rec[name] = URL.createObjectURL(blob);
+        if (S.day) {
+          const names = S.day === 1 && name === "01a" ? [name, "day1"] : [name];
+          const kept = await keep(names, { data: await blob.arrayBuffer(), type: blob.type }).catch(() => {});
+          if (!kept) note("This browser can't keep your recording. You can hear it now, but not after closing the page.");
+        }
       }
       ok();
     };
@@ -172,6 +220,7 @@ function saveRecording(name) {
 }
 
 /* ---- Drawing ---- */
+const key = slot => S.d.id + slot;
 const note = t => { const n = $(".note"); if (n) n.textContent = t; };
 const blank = p => `<span class="gap">… <small>(${p.en})</small></span>`;
 const lineHtml = (l, i, gaps) => `<li class="${l.s}" data-i="${i}"><div class="who">${NAMES[l.s]}</div>
@@ -209,6 +258,64 @@ function textOptions(de, en) {
 }
 const TEXT = `<label class="opt"><input type="checkbox" id="de"> German text</label>
   <label class="opt"><input type="checkbox" id="en"> English</label>`;
+
+function compare() {
+  const mine = S.rec[key("shadow")];
+  if (!mine) return;
+  $("#cmp").innerHTML = `<p>Now compare: listen for rhythm and which words you swallowed.</p>
+    <div class="row"><button id="both"></button><button id="mine"></button></div>`;
+  toggle("#both", "Play original, then me", "Stop", async sig => { await playAll(sig); mark(-1); await wait(.6, sig); await play(mine, sig); });
+  toggle("#mine", "Play only me", "Stop", sig => play(mine, sig));
+}
+async function recordAlong(sig) {
+  $("#cmp").innerHTML = "";
+  if (await openMic(sig)) rec.recorder.start();
+  await playAll(sig); await wait(.8, sig);
+  await saveRecording("shadow");
+  sig.throwIfAborted();   // the page may have moved on while saving
+}
+async function fillGaps(sig) {
+  $(".lines").outerHTML = linesHtml(true, "no-en");
+  for (const [i, l] of S.d.lines.entries()) {
+    mark(i);
+    await play(l.g || l.a, sig);
+    if (l.g) {
+      $(`li[data-i="${i}"] .de`).innerHTML = l.p.map(p => p.en ? `<span class="gap">${p.t}</span>` : p.t).join("");
+      await wait(.4, sig); await play(l.a, sig);
+    }
+    await wait(.4, sig);
+  }
+}
+/* Program: does n rounds with one press, shows how many are left, and goes on where it was paused. */
+function rounds(n, unit, each, { again = 0, rest, cls } = {}) {
+  let i = 0;
+  const show = () => { $("#left").textContent = i < n ? `${n - i} ${unit}${n - i > 1 ? "s" : ""} left` : "Done. Go to the next step."; };
+  show();
+  toggle("#go", () => { rest?.(); return i === 0 ? "Start" : i < n ? "Continue" : "Do it once more"; }, "Pause", async sig => {
+    if (i >= n) i = again;
+    for (; i < n; i++) { show(); await each(i, sig); }
+    show(); complete();
+  }, cls);
+}
+const COUNTED = `<p class="left" id="left"></p><div class="row"><button id="go"></button></div>`;
+/* The step's work is done: "Skip step" becomes "Next step". */
+function complete() {
+  if (!S.day) return;
+  S.ok.add(S.n);
+  fwdLabel();
+}
+function fwdLabel() {
+  const last = S.n === S.route.length - 1, ok = !S.day || S.ok.has(S.n), b = $("#fwd");
+  b.textContent = !ok ? "Skip step" : !last ? "Next step" : S.day ? `Finish day ${S.day}` : "Finish";
+  b.classList.toggle("main", ok);
+}
+const shuffle = a => { a = [...a]; for (let i = a.length; i > 1;) { const j = Math.random() * i-- | 0; [a[i], a[j]] = [a[j], a[i]]; } return a; };
+/* Today's phrases once per round, with earlier ones mixed in between. */
+function deck({ now, old, rounds: n, max }) {
+  const cards = ds => ds.flatMap(id => phrases(DIALOGUES.find(d => d.id === id)));
+  const today = cards(now), extra = shuffle(cards(old)).slice(0, max - n * today.length);
+  return Array.from({ length: n }, (_, r) => shuffle([...today, ...extra.filter((_, i) => i % n === r)])).flat();
+}
 
 /* ---- Steps: each draws itself and wires its buttons ---- */
 const STEPS = {
@@ -249,18 +356,8 @@ const STEPS = {
       <div class="row"><button id="go"></button></div>${linesHtml(false, "no-en no-de")}
       <div id="cmp"></div>`,
     wire() {
-      const compare = () => {
-        if (!S.rec.shadow) return;
-        $("#cmp").innerHTML = `<p>Now compare: listen for rhythm and which words you swallowed.</p>
-          <div class="row"><button id="both"></button><button id="mine"></button></div>`;
-        toggle("#both", "Play original, then me", "Stop", async sig => { await playAll(sig); mark(-1); await wait(.6, sig); await play(S.rec.shadow, sig); });
-        toggle("#mine", "Play only me", "Stop", sig => play(S.rec.shadow, sig));
-      };
-      toggle("#go", () => { compare(); return S.rec.shadow ? "Record again" : "Start and record"; }, "Stop", async sig => {
-        $("#cmp").innerHTML = "";
-        if (await openMic(sig)) rec.recorder.start();
-        await playAll(sig); await wait(.8, sig);
-        await saveRecording("shadow");
+      toggle("#go", () => { compare(); return S.rec[key("shadow")] ? "Record again" : "Start and record"; }, "Stop", async sig => {
+        await recordAlong(sig);
       }, "recording");
     } },
 
@@ -268,33 +365,114 @@ const STEPS = {
       <div class="row"><button id="go"></button></div>${linesHtml(true, "no-en")}`,
     wire() {
       toggle("#go", "Start", "Stop", async sig => {
-        $(".lines").outerHTML = linesHtml(true, "no-en");
-        for (const [i, l] of S.d.lines.entries()) {
-          mark(i);
-          await play(l.g || l.a, sig);
-          if (l.g) {
-            $(`li[data-i="${i}"] .de`).innerHTML = l.p.map(p => p.en ? `<span class="gap">${p.t}</span>` : p.t).join("");
-            await wait(.4, sig); await play(l.a, sig);
-          }
-          await wait(.4, sig);
-        }
+        await fillGaps(sig);
       });
     } },
 
   talk1: talk("Your turn", "a", 45, "No text this time. You get 3 seconds, then talk for 45. Mistakes are fine, just don't stop."),
   talk2: talk("Again, faster", "b", 30, "Same situation, but only 30 seconds. Say the same things with fewer pauses."),
 
-  review: { h: "Listen to yourself", draw: () => S.rec.a || S.rec.b
+  review: { h: "Listen to yourself", draw: () => S.rec[key("a")] || S.rec[key("b")]
       ? `<p>Where did you pause? Was the second one smoother?</p>
-        <div class="row">${S.rec.a ? `<button id="a"></button>` : ""}${S.rec.b ? `<button id="b"></button>` : ""}</div>
+        <div class="row">${S.rec[key("a")] ? `<button id="a"></button>` : ""}${S.rec[key("b")] ? `<button id="b"></button>` : ""}</div>
         <p>Phrases you could have used:</p>${phraseList()}`
       : `<p>There is no recording to play. These are the phrases you could have used:</p>${phraseList()}`,
     wire() {
-      if (S.rec.a) toggle("#a", "Play first try", "Stop", sig => play(S.rec.a, sig));
-      if (S.rec.b) toggle("#b", "Play second try", "Stop", sig => play(S.rec.b, sig));
+      complete();
+      if (S.rec[key("a")]) toggle("#a", "Play first try", "Stop", sig => play(S.rec[key("a")], sig));
+      if (S.rec[key("b")]) toggle("#b", "Play second try", "Stop", sig => play(S.rec[key("b")], sig));
+    } },
+
+  /* ---- Steps of the 12-day program ---- */
+  gaps: { get h() { return S.at.ds.some(d => d !== S.d.id) ? "Warm up with earlier dialogues" : "Fill in the phrases"; },
+    draw: () => `<p>The voice goes silent at the yellow gaps. Say the missing phrase out loud, then hear the full line.</p>
+      ${COUNTED}<h2 id="title" lang="de"></h2>${linesHtml(true, "no-en")}`,
+    wire() {
+      const { ds } = S.at;
+      const show = i => { S.d = DIALOGUES.find(d => d.id === ds[i]); $("#title").textContent = S.d.title; $(".lines").outerHTML = linesHtml(true, "no-en"); };
+      show(0);
+      rounds(ds.length, "dialogue", async (i, sig) => { show(i); await fillGaps(sig); await wait(.6, sig); });
+    } },
+
+  listen2: { h: "Listen", draw: () => `<p>First time: no text, just get the story. Second time: read along, with the English underneath.</p>
+      ${COUNTED}${linesHtml(false, "no-de no-en")}`,
+    wire() {
+      rounds(2, "time", async (i, sig) => {
+        const c = $(".lines").classList; c.toggle("no-de", !i); c.toggle("no-en", !i);
+        await playAll(sig); await wait(1, sig);
+      }, { again: 1 });
+    } },
+
+  lines: { h: "Line by line", draw: () => `<p>Speak at the same time as the voice, not after it. Each line comes ${S.at.slow} times slowly, then ${S.at.full} times at full speed. The next line starts by itself.</p>
+      ${COUNTED}<p class="where" id="count"></p><div id="one"></div>`,
+    wire() {
+      const { slow, full } = S.at, per = slow + full, L = S.d.lines;
+      const show = i => {
+        const l = i / per | 0, k = i % per;
+        $("#count").textContent = `Line ${l + 1} of ${L.length}, ${k < slow ? "slow" : "full speed"}, ${per - k} more of this line`;
+        if ($("#one li")?.dataset.i !== String(l)) $("#one").innerHTML = `<ul class="lines big">${lineHtml(L[l], l)}</ul>`;
+        return [l, k < slow ? SLOW : 1];
+      };
+      show(0);
+      rounds(per * L.length, "repeat", async (i, sig) => { const [l, rate] = show(i); mark(l); await play(L[l].a, sig, rate); await wait(.7, sig); });
+    } },
+
+  withText: { h: "Shadow with the text", draw: () => `<p>The whole dialogue without stopping. Speak along, and keep going if you slip.</p>
+      ${COUNTED}${linesHtml(false, "no-en")}`,
+    wire() { rounds(S.at.n, "time", async (i, sig) => { await playAll(sig); await wait(1, sig); }, { again: S.at.n - 1 }); } },
+
+  noText: { h: "Shadow without the text", draw: () => `<p>Same dialogue, only by ear. The last time you're recorded, so use headphones: then the recording has only your voice.</p>
+      ${COUNTED}<div id="cmp"></div>${linesHtml(false, "no-en no-de")}`,
+    wire() {
+      const last = S.at.n - 1;
+      rounds(S.at.n, "time", async (i, sig) => {
+        if (i < last) { await playAll(sig); return wait(1, sig); }
+        $("#left").textContent = "Last time, now recording";
+        $("#go").classList.add("recording");
+        await recordAlong(sig);
+      }, { again: last, rest: compare });
+    } },
+
+  fast: { h: "Fast phrases", draw: () => `<p>You see the English. Say it in German before the 3 seconds are over, then repeat the full line with the voice.</p>
+      ${COUNTED}<div class="card"><p class="task" id="ask"></p><div id="answer"></div></div>`,
+    wire() {
+      const cards = deck(S.at);
+      rounds(cards.length, "phrase", async (i, sig) => {
+        const c = cards[i];
+        $("#ask").textContent = c.en; $("#answer").innerHTML = `<div class="clock" role="timer"></div>`;
+        await wait(3, sig, t => { $(".clock").textContent = t; });
+        $("#answer").innerHTML = `<p class="hint" lang="de">${c.t}</p><ul class="lines">${lineHtml(c.line, 0)}</ul>`;
+        await play(c.line.a, sig); await wait(1, sig);
+      });
+    } },
+
+  speak1: talk("Your turn", "a", 60, "No text this time. You get 3 seconds, then talk for 60. Mistakes are fine, just don't stop."),
+  speak2: talk("Again, faster", "b", 45, "Same situation, but only 45 seconds. Say the same things with fewer pauses."),
+  test: talk("Final test", "a", 60, "This is your speaking task from Day 1. You get 3 seconds, then talk for 60. Afterwards you hear both recordings."),
+
+  hearAll: { h: "Listen to yourself", draw: () => {
+      const has = S.at.ds.filter(d => S.rec[d + "b"]);
+      return has.length ? `<p>Your second tries. Where did you pause, and which phrase would have helped?</p>
+        ${has.map(d => `<div class="row"><button id="h${d}"></button><span lang="de">${DIALOGUES.find(x => x.id === d).title}</span></div>`).join("")}`
+        : `<p>There is no recording to play. You can finish the day.</p>`;
+    },
+    wire() { complete(); S.at.ds.forEach(d => S.rec[d + "b"] && toggle("#h" + d, "Play", "Stop", sig => play(S.rec[d + "b"], sig))); } },
+
+  compare: { h: "Day 1 and today", draw: () => {
+      const old = S.rec.day1, now = S.rec[key("a")];
+      return `<p>${old && now ? "Same task, before and after. Listen for pauses, speed and how many phrases you use."
+          : old ? "There is no recording from today, but here is the one from Day 1."
+          : now ? "There is no Day 1 recording on this device, but here is the one from today."
+          : "There are no recordings on this device. You can finish the day."}</p>
+        <div class="row">${old ? `<button id="old"></button>` : ""}${now ? `<button id="now"></button>` : ""}</div>`;
+    },
+    wire() {
+      complete();
+      if (S.rec.day1) toggle("#old", "Play Day 1", "Stop", sig => play(S.rec.day1, sig));
+      if (S.rec[key("a")]) toggle("#now", "Play today", "Stop", sig => play(S.rec[key("a")], sig));
     } },
 };
-const phrases = () => S.d.lines.flatMap(l => l.p.filter(p => p.en));
+const phrases = (d = S.d) => d.lines.flatMap(l => l.p.filter(p => p.en).map(p => ({ ...p, line: l })));
 const phraseList = () => `<ul>${phrases().map(p => `<li><span lang="de">${p.t}</span> <span class="quiet">(${p.en})</span></li>`).join("")}</ul>`;
 
 function talk(h, slot, sec, intro) {
@@ -309,10 +487,10 @@ function talk(h, slot, sec, intro) {
       const b = $("#go");
       const rest = () => {
         finish = S.save = null; delete b.dataset.busy;
-        b.textContent = S.rec[slot] ? "Record again" : "Start"; b.className = "main"; clock("");
-        $("#hear").hidden = !S.rec[slot];
+        b.textContent = S.rec[key(slot)] ? "Record again" : "Start"; b.className = "main"; clock("");
+        $("#hear").hidden = !S.rec[key(slot)];
       };
-      toggle("#hear", "Play my recording", "Stop", sig => play(S.rec[slot], sig));
+      toggle("#hear", "Play my recording", "Stop", sig => play(S.rec[key(slot)], sig));
       rest();
       b.onclick = () => {
         if (finish) return finish();
@@ -326,6 +504,7 @@ function talk(h, slot, sec, intro) {
           b.textContent = "I'm done"; b.classList.add("recording");
           await Promise.race([wait(sec, sig, clock), new Promise(ok => { finish = ok; })]);
           await saveRecording(slot);
+          if (!sig.aborted) complete();
         }, rest);
       };
     } };
@@ -337,30 +516,83 @@ ROUTES.full = [...ROUTES.shadow, ...ROUTES.speak];
 
 function drawStep() {
   stop();
-  const route = ROUTES[S.mode], step = STEPS[route[S.n]], last = S.n === route.length - 1;
+  const { route, day, n } = S;
+  S.at = route[n];
+  S.d = DIALOGUES.find(d => d.id === S.at.d);
+  const step = STEPS[S.at.k];
+  if (day) store.set("program", { day, n });
   app.innerHTML = `<div class="top"><button id="quit">Quit</button>
-      <div class="bar" role="img" aria-label="Step ${S.n + 1} of ${route.length}">${route.map((_, i) => `<i class="${i <= S.n ? "on" : ""}"></i>`).join("")}</div></div>
+      <div class="bar" role="img" aria-label="Step ${n + 1} of ${route.length}">${route.map((_, i) => `<i class="${i <= n ? "on" : ""}"></i>`).join("")}</div></div>
+    ${day ? `<p class="where">Day ${day}, step ${n + 1} of ${route.length}, about ${Math.round(minutes(S.at))} min</p>` : ""}
     <h1 tabindex="-1">${step.h}</h1><p class="note" role="status"></p>${step.draw()}
-    <nav><div><button id="back" ${S.n ? "" : "disabled"}>Back</button><button id="fwd" class="main">${last ? "Finish" : "Next step"}</button></div></nav>`;
+    <nav><div><button id="back">Back</button><button id="fwd"></button></div></nav>`;
+  fwdLabel();
   step.wire();
   $("#quit").onclick = () => history.back();
   /* Moving on while talking keeps the recording. */
-  $("#back").onclick = async () => { await S.save?.(); S.n--; drawStep(); };
-  $("#fwd").onclick = async () => {
+  const move = by => async () => {
+    const s = S;
+    $("#back").disabled = $("#fwd").disabled = true;   // a second tap while saving would skip a step
     await S.save?.();
-    if (!last) { S.n++; return drawStep(); }
-    const done = store.get("done", {});
-    done[S.d.id] = (done[S.d.id] || 0) + 1;
-    store.set("done", done);
+    if (S !== s) return;   // left the page meanwhile
+    if (by > 0) S.ok.add(n);
+    if (route[n + by]) { S.n += by; return drawStep(); }
+    if (day) return finishDay();
+    countDone(S.d.id);
     history.back();
   };
+  $("#back").onclick = move(-1); $("#fwd").onclick = move(1);
+  $("#back").disabled = !n;
   scrollTo(0, 0);
   $("h1").focus({ preventScroll: true });
 }
-function start(id) {
-  S = { d: DIALOGUES.find(d => d.id === id), mode: store.get("mode", "full"), n: 0, rec: {} };
+function countDone(id) {
+  const done = store.get("done", {});
+  done[id] = (done[id] || 0) + 1;
+  store.set("done", done);
+}
+function finishDay() {
+  stop();
+  const { day } = S, next = day + 1, d = newDialogue(day);
+  if (d) countDone(d.id);
+  store.set("program", { day: next, n: 0 });
+  forget(false);
+  app.innerHTML = day === LAST_DAY
+    ? `<h1 tabindex="-1">You finished all 12 days</h1><p>To stay fluent, do one full round of any dialogue every day or two.</p>`
+    : `<h1 tabindex="-1">Day ${day} finished</h1>
+      <p>Tomorrow is Day ${next}: <span lang="${newDialogue(next) ? "de" : "en"}">${dayTitle(next)}</span>. If you miss a day, nothing is lost. You just continue there.</p>`;
+  app.innerHTML += `<div class="row"><button id="quit" class="main">Back to start</button></div>`;
+  $("#quit").onclick = () => history.back();
+  scrollTo(0, 0);
+  $("h1").focus({ preventScroll: true });
+}
+function open(session) {
+  S = { n: 0, ok: new Set(), rec: {}, ...session };
   history.pushState({ session: 1 }, "");
   drawStep();
+}
+const start = id => open({ route: ROUTES[store.get("mode", "full")].map(k => ({ k, d: id })) });
+const progress = () => {
+  const { day = 1, n = 0 } = store.get("program", {});
+  return { day, n: day > LAST_DAY ? 0 : Math.min(n, dayPlan(day).length - 1) };
+};
+async function startDay() {
+  const { day, n } = progress();
+  navigator.storage?.persist?.().catch(() => {});   // asks the browser not to clear the Day 1 recording
+  const rec = await keptRecordings();
+  if (S) return Object.values(rec).forEach(URL.revokeObjectURL);
+  open({ day, n, rec, route: dayPlan(day), ok: new Set(Array(n).keys()) });
+}
+function programHtml() {
+  const { day, n } = progress(), over = day > LAST_DAY;
+  const bar = `<div class="bar" role="img" aria-label="${day - 1} of 12 days finished">${Array.from({ length: LAST_DAY }, (_, i) => `<i class="${i < day - 1 ? "on" : ""}"></i>`).join("")}</div>`;
+  if (over) return `<section class="program"><h2>12-day program</h2>${bar}<p>You finished all 12 days.</p><button id="again">Start again from Day 1</button></section>`;
+  const steps = dayPlan(day).length, min = Math.round(dayPlan(day).reduce((s, x) => s + minutes(x), 0));
+  return `<section class="program"><h2>12-day program</h2>
+    ${day === 1 && !n ? `<p>About 30 minutes a day. The page tells you what to do, step by step, until the day is finished.</p>` : ""}${bar}
+    <button class="main" id="day">${n ? "Continue" : "Start"} Day ${day}</button>
+    <p>${dayTitle(day)}, ${n ? `step ${n + 1} of ${steps}` : `${steps} steps, about ${min} minutes`}</p>
+    <p class="quiet">Always use the same phone or computer and the same browser. Your progress and recordings are saved only there.</p></section>`;
 }
 function home() {
   stop();
@@ -368,13 +600,22 @@ function home() {
   S = null;
   const mode = store.get("mode", "full"), done = store.get("done", {});
   app.innerHTML = `<h1 tabindex="-1">Speak along, then speak for yourself</h1>
-    <p>Ten short German dialogues. Shadow Lena and Jonas, then use their phrases in your own words.</p>
+    <p>Shadow Lena and Jonas in ten short German dialogues, then use their phrases in your own words.</p>
+    ${programHtml()}
+    <h2>Extra practice</h2>
     <fieldset class="modes"><legend>What do you want to practise?</legend>${Object.entries(MODES).map(([k, [t, x]]) =>
       `<label><input type="radio" name="mode" value="${k}" ${k === mode ? "checked" : ""}><span>${t} <span class="quiet">(${x})</span></span></label>`).join("")}</fieldset>
     <ul class="list">${DIALOGUES.map(d => `<li><button data-id="${d.id}"><b lang="de">${d.title}</b><span>${d.en}</span>
       <span class="done">${done[d.id] ? `Done ${done[d.id]}x` : ""}</span></button></li>`).join("")}</ul>`;
   app.querySelectorAll("[name=mode]").forEach(r => r.onchange = () => store.set("mode", r.value));
   app.querySelectorAll("[data-id]").forEach(b => b.onclick = () => start(b.dataset.id));
+  if ($("#day")) $("#day").onclick = startDay;
+  if ($("#again")) $("#again").onclick = async () => {
+    if (!confirm("Start again from Day 1? This deletes your Day 1 recording.")) return;
+    await forget(true);
+    store.set("program", { day: 1, n: 0 });
+    home();
+  };
   scrollTo(0, 0);
 }
 addEventListener("popstate", home);
