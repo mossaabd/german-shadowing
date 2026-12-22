@@ -439,6 +439,7 @@ const STEPS = {
       const cards = deck(S.at);
       rounds(cards.length, "phrase", async (i, sig) => {
         const c = cards[i];
+        audio.src = c.line.a; audio.play().catch(() => {}); audio.pause();   // iPhones only allow sound that starts in the tap itself, not 3 seconds later
         $("#ask").textContent = c.en; $("#answer").innerHTML = `<div class="clock" role="timer"></div>`;
         await wait(3, sig, t => { $(".clock").textContent = t; });
         $("#answer").innerHTML = `<p class="hint" lang="de">${c.t}</p><ul class="lines">${lineHtml(c.line, 0)}</ul>`;

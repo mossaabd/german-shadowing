@@ -20,10 +20,10 @@ function dayPlan(day) {
   return [
     ...(old.length ? [{ k: "gaps", d, ds: old.slice(-4) }] : []),
     { k: "listen2", d },
-    { k: "lines", d, slow: early ? 5 : 4, full: early ? 8 : 6 },
+    { k: "lines", d, slow: day === 1 ? 6 : early ? 5 : 4, full: early ? 9 : 8 },
     { k: "withText", d, n: early ? 7 : 5 },
     { k: "noText", d, n: early ? 5 : 4 },
-    { k: "fast", d, now: [d], old, rounds: early ? 3 : 2, max: 24 },
+    { k: "fast", d, now: [d], old, rounds: day === 1 ? 4 : early ? 3 : 2, max: 24 },
     { k: "gaps", d, ds: Array(day === 1 ? 3 : 2).fill(d) },
     { k: "speak1", d }, { k: "speak2", d }, { k: "review", d },
   ];
